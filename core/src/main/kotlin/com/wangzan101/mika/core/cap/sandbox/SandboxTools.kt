@@ -25,6 +25,7 @@ import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.PathMatcher
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.regex.PatternSyntaxException
@@ -39,12 +40,18 @@ import com.wangzan101.mika.core.tool.OutputClip
 import com.wangzan101.mika.core.workspace.GatedFile
 import com.wangzan101.mika.core.workspace.SandboxError
 import com.wangzan101.mika.core.learn.knowledge.ScriptManifest
+import com.wangzan101.mika.core.learn.skills.ImportedSkillNote
+import com.wangzan101.mika.core.learn.skills.SkillDeps
 import com.wangzan101.mika.core.workspace.WorkspaceFileGate
 import com.wangzan101.mika.core.workspace.SandboxPaths
 
 private const val MB = 1L shl 20
 private const val GB = 1L shl 30
 internal const val DEFAULT_TIMEOUT_SEC = 60
+/** 导入技能头一次跑脚本前补装依赖的时限(大包如 LibreOffice 要下几百 MB)。 */
+private const val INSTALL_TIMEOUT_MS = 900_000L
+/** 本进程里已补齐的依赖组合:不再每次都查。 */
+private val preparedNeeds: MutableSet<Set<String>> = java.util.Collections.synchronizedSet(HashSet())
 internal const val MAX_READ_BYTES = 262_144
 /** 运行环境没准备好时,工具最多等这么久(首次启动解包约一两分钟)。 */
 internal const val PREPARE_WAIT_MS = 120_000L
@@ -303,17 +310,29 @@ internal class SandboxTools(
             ?: return unavailable("script must be a path inside the source directory, e.g. scripts/tool.py.")
         val skillRel = skillDir.removePrefix("${SandboxPaths.SKILLS}/")
         val rel = path.removePrefix("$skillDir/")
-        val interpreter = ScriptManifest.interpreterFor(rel)
-            ?: return unavailable("only .py, .mjs, .js and .sh scripts can be run.")
         // 清单的 file 写技能目录下的路径;只写了文件名(相对 scripts/)的也认
         // 先把技能目录核对成打包的那份:App 更新带来的新脚本立刻可用,被改过的换回原样
         sandbox.prepare()
         val entry = sandbox.scriptManifest(skillRel).firstOrNull { it.file == rel || "scripts/${it.file}" == rel }
             ?: return unavailable("$rel is not listed as a runnable script of $skillRel (knowledge_read or skill_read lists its scripts).")
+        val interpreter = entry.interpreter ?: ScriptManifest.interpreterFor(rel)
+            ?: return unavailable("only .py, .mjs, .js, .sh and .bash scripts can be run.")
         val (runnable, why) = ScriptManifest.effectiveRunnable(entry, network)
         if (!runnable) return unavailable("$rel is not runnable now: $why.")
         if (sandbox.hostPath(ws, path, forWrite = false)?.isFile != true) return unavailable("$rel is missing from the source directory.")
         storageLow()?.let { return it }
+        // 导入的技能:头一次跑时补装它要的程序和库(本进程装好过的不再查)
+        val installs = entry.needs.filter { n -> listOf("apk:", "py:", "npm:").any(n::startsWith) }
+        if (skillRel.startsWith("${ImportedSkillNote.DIR}/") && installs.isNotEmpty() && installs.toSet() !in preparedNeeds) {
+            onProgress("preparing what $skillRel needs")
+            val r = sandbox.run(ws, listOf("/bin/sh", "-c", SkillDeps.installScript(installs)), null, INSTALL_TIMEOUT_MS, onProgress)
+            if (r.exitCode == 0) preparedNeeds += installs.toSet()
+            else {
+                val missing = r.output.lineSequence().firstOrNull { it.startsWith("MISSING:") }?.removePrefix("MISSING:")?.trim()
+                return unavailable("could not install what $rel needs" + (missing?.let { " ($it)" } ?: "") + ". " +
+                    (if (!network) ScriptManifest.NEEDS_NETWORK + ", then try again." else "Tell the user; the script was not run."))
+            }
+        }
         // /opt/mika/skills 在沙箱里写得动(PRoot 的绑定可写),所以跑之前逐字节核对打包的那份
         if (!sandbox.verifyScript(skillRel, rel)) return unavailable("$rel differs from the copy that comes with Mika and could not be restored, so it was not run.")
         (onScript ?: onCommand)((listOf("$skillRel/$rel") + args).joinToString(" "))
@@ -610,10 +629,17 @@ internal class SandboxTools(
         return ToolExecution(JsonObject(r.content + ("matches" to JsonPrimitive(found)))) to null
     }
 
+    // 路径段开头的「**/」也匹配零层目录(Java 的 glob 要求至少一层):「**/x.csv」能匹配 x.csv
+    private fun globMatcher(g: String): PathMatcher {
+        val fs = FileSystems.getDefault()
+        // 「**/」本来就写在 {} 里时不能再套一层 {},照原样用
+        return try { fs.getPathMatcher("glob:" + g.replace(Regex("(?<![^/])\\*\\*/"), "{**/,}")) } catch (e: PatternSyntaxException) { fs.getPathMatcher("glob:$g") }
+    }
+
     internal fun listFiles(a: Args, ws: String): ToolExecution {
         val t = resolve(ws, a.str("path", max = 4096) ?: SandboxPaths.WORKSPACE, write = false) ?: return outside()
         val base = t.path
-        val glob = a.str("glob", max = 300)?.let { g -> FileSystems.getDefault().getPathMatcher("glob:$g") to ('/' in g) }
+        val glob = a.str("glob", max = 300)?.let { g -> globMatcher(g) to ('/' in g) }
         val recursive = a.bool("recursive", false)
         val max = a.int("maxEntries", 1, MAX_LIST) ?: DEFAULT_LIST
         val rootPath = t.host.toPath()
@@ -651,7 +677,7 @@ internal class SandboxTools(
         val regex = try { Regex(raw) } catch (e: PatternSyntaxException) { throw ArgError("pattern", "not a valid regular expression: ${e.description}") }
         val t = resolve(ws, a.str("path", max = 4096) ?: SandboxPaths.WORKSPACE, write = false) ?: return outside()
         val base = t.path
-        val glob = a.str("glob", max = 300)?.let { g -> FileSystems.getDefault().getPathMatcher("glob:$g") to ('/' in g) }
+        val glob = a.str("glob", max = 300)?.let { g -> globMatcher(g) to ('/' in g) }
         val rootPath = t.host.toPath()
         if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) {
             // 工作区本身还没建(读不建目录):就是空的,不算找不到

@@ -254,6 +254,7 @@ private fun CallSettingsWorkspace(
                 onVoiceProfiles = onVoiceProfiles, onChecklist = { checklistOpen = true }, onAudio = { audioOpen = true },
                 onDefaultSim = { id -> scope.launch { save { it.copy(defaultOutgoingSimId = id) } } },
                 onSummaryEnabled = { enabled -> scope.launch { save { it.copy(summaryEnabled = enabled) } } },
+                onRecordAudio = { enabled -> scope.launch { save { it.copy(recordAudio = enabled) } } },
             )
         }
         return
@@ -381,6 +382,9 @@ private fun CallSettingsWorkspace(
                                 onSaveDraft = runtime::saveFollowUpDraft,
                                 focusRecordId = initialHistoryCallId,
                                 onClear = runtime::clearHistory,
+                                recordings = remember(runtime) {
+                                    CallRecordingAccess(runtime.recordings::exists, runtime.recordings::decryptTo, runtime.records::deleteRecording)
+                                },
                                 onReuseTask = if (pendingLockedDial != null || busy || controlBusy) null else { number, brief ->
                                     if (taskDraft.hasContent) pendingReuse = number to brief else reuse(number, brief)
                                 },
@@ -692,6 +696,7 @@ private fun CallPreferencesPage(
     onStop: () -> Unit, onVoiceProfiles: () -> Unit, onChecklist: () -> Unit, onAudio: () -> Unit,
     onDefaultSim: (String?) -> Unit,
     onSummaryEnabled: (Boolean) -> Unit,
+    onRecordAudio: (Boolean) -> Unit,
 ) {
     var simOpen by rememberSaveable { mutableStateOf(false) }
     GroupLabel(stringResource(R.string.calls_settings_sound))
@@ -740,26 +745,31 @@ private fun CallPreferencesPage(
     }
 
     GroupLabel(stringResource(R.string.calls_settings_records))
-    GroupCard {
+    GroupCard(note = stringResource(R.string.calls_summary_cloud_consent)) {
         ListRow(MikaIcons.Spark, stringResource(R.string.calls_summary_enable), first = true,
             modifier = Modifier.toggleable(config.summaryEnabled, enabled = canConfigure, role = Role.Switch,
                 onValueChange = onSummaryEnabled)) {
             MikaSwitch(config.summaryEnabled, null, modifier = Modifier.testTag("call-summary-enabled"), enabled = canConfigure)
         }
     }
-    FooterNote(stringResource(R.string.calls_summary_cloud_consent))
+    GroupCard(note = stringResource(R.string.calls_recording_note)) {
+        ListRow(MikaIcons.Sound, stringResource(R.string.calls_recording_enable), first = true,
+            modifier = Modifier.toggleable(config.recordAudio, enabled = canConfigure, role = Role.Switch,
+                onValueChange = onRecordAudio)) {
+            MikaSwitch(config.recordAudio, null, modifier = Modifier.testTag("call-recording-enabled"), enabled = canConfigure)
+        }
+    }
 
     // 不再有「启用」大开关:做完准备清单就是启用,不想用了在这里停用
     if (config.enabled) {
         Spacer(Modifier.height(16.dp))
-        GroupCard {
+        GroupCard(note = stringResource(R.string.calls_disable_sub)) {
             Box(
                 Modifier.fillMaxWidth().clickable(enabled = !stopBusy, role = Role.Button, onClick = onStop)
                     .heightIn(min = 52.dp).testTag("call-disable"),
                 contentAlignment = Alignment.Center,
             ) { Text(stringResource(R.string.calls_disable_short), style = MaterialTheme.typography.bodyLarge, color = MikaTheme.colors.bad) }
         }
-        FooterNote(stringResource(R.string.calls_disable_sub))
     }
 }
 
