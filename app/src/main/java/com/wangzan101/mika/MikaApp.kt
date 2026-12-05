@@ -29,6 +29,7 @@ import com.wangzan101.mika.chat.ConversationDeleter
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.chat.CurrentChat
 import com.wangzan101.mika.chat.ProjectDeleter
+import com.wangzan101.mika.chat.ProjectEnvStore
 import com.wangzan101.mika.chat.ProjectStore
 import com.wangzan101.mika.chat.SharedDraftStore
 import com.wangzan101.mika.chat.WorkspaceResolver
@@ -346,6 +347,18 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     /** 项目定义:整个进程一份。 */
     val projects: ProjectStore by lazy { ProjectStore(this) }
 
+    /** 项目级环境变量(加密):项目工作区里跑的命令都带上。 */
+    val projectEnv: ProjectEnvStore by lazy {
+        ProjectEnvStore(
+            java.io.File(filesDir, ProjectEnvStore.DIRECTORY),
+            com.wangzan101.mika.settings.KeystoreKeyCipher(ProjectEnvStore.KEY_ALIAS),
+        )
+    }
+
+    /** 沙箱工作区 [wire] 自带的环境变量:项目工作区给项目的,对话自己的工作区没有。 */
+    fun workspaceEnv(wire: String): Map<String, String> =
+        (WorkspaceKey.parse(wire) as? WorkspaceKey.Project)?.let { projectEnv.get(it.id) }.orEmpty()
+
     /** 对话编号到工作区的解析器(不依赖 [chat] 避免循环 lazy)。 */
     val workspaceResolver: WorkspaceResolver by lazy { WorkspaceResolver(conversations, projects) }
 
@@ -372,6 +385,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 val imports = com.wangzan101.mika.task.DeviceImportStore.get(app)
                 imports.removeWorkspace(WorkspaceKey.Project(pid).wire)
                 ids.forEach(imports::removeConversation)
+                projectEnv.delete(pid)
             },
         )
     }
